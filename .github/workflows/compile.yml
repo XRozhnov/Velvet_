@@ -1,0 +1,37 @@
+name: Compile
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { flavor: armv7,     task: Armv7,     note: "ARM 32-bit phones/tablets, Android 5.0+" }
+          - { flavor: armv8,     task: Armv8,     note: "ARM 64-bit phones/tablets, Android 7.0+" }
+          - { flavor: x86,       task: X86,       note: "x86/x86_64 emulators and Chromebooks, Android 7.0+" }
+          - { flavor: tv,        task: Tv,        note: "Android TV, remote (D-pad) UI, Android 5.0+" }
+          - { flavor: universal, task: Universal, note: "All devices, Android 8.0+" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Compile
+        run: gradle :app:assemble${{ matrix.task }}Release --stacktrace
+      - name: Package + version txt
+        run: |
+          VER=$(grep '^appVersion=' gradle.properties | cut -d= -f2)
+          mkdir -p dist
+          cp app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk dist/Velvet-$VER-${{ matrix.flavor }}.apk
+          {
+            echo "Velvet $VER (${{ matrix.flavor }})"
+            echo "Built: $(date -u +%F) commit ${GITHUB_SHA::7}"
+            echo "For: ${{ matrix.note }}"
+            echo; cat app/src/main/assets/CHANGELOG.md
+          } > dist/Velvet-$VER-${{ matrix.flavor }}.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: "Velvet-${{ matrix.flavor }}", path: dist/* }
