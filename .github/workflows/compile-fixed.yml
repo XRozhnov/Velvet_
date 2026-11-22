@@ -1,0 +1,277 @@
+name: Compile
+
+# Builds 5 APKs (armv7, armv8, x86, tv, universal) for the Velvet Android project.
+#
+# Works with ANY of these repository layouts (GitHub's "Add files via upload"
+# does NOT unzip archives, so the zip case is handled here):
+#   1. extracted project files at the repo root
+#   2. extracted project inside a sub-folder
+#   3. the project .zip itself (velvet-x.y.z.zip) uploaded as-is, in any folder;
+#      if several zips are present, the highest version (sort -V) is used
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { flavor: armv7,     task: Armv7,     note: "ARM 32-bit phones/tablets, Android 6.0+" }
+          - { flavor: armv8,     task: Armv8,     note: "ARM 64-bit phones/tablets, Android 7.0+" }
+          - { flavor: x86,       task: X86,       note: "x86/x86_64 emulators and Chromebooks, Android 7.0+" }
+          - { flavor: tv,        task: Tv,        note: "Android TV, remote (D-pad) UI, Android 6.0+" }
+          - { flavor: universal, task: Universal, note: "All devices, Android 8.0+" }
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # ------------------------------------------------------------------
+      # Find the Gradle project: loose files first, otherwise unpack the zip.
+      # ------------------------------------------------------------------
+      - name: Find or unpack the Android project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/velvet-src"
+
+          # Shallowest settings.gradle.kts under $1 (prints nothing if none).
+          find_settings() {
+            find "$1" -type f -name settings.gradle.kts -not -path '*/.git/*' 2>/dev/null \
+              | awk -F/ '{print NF" "$0}' | sort -n | sed -n '1p' | cut -d' ' -f2- || true
+          }
+
+          # 0 if directory $1 holds a complete Gradle project; prints what is missing.
+          validate_dir() {
+            local d="$1" ok=0 f
+            for f in settings.gradle.kts build.gradle.kts gradle.properties \
+                     app/build.gradle.kts app/src/main/AndroidManifest.xml; do
+              if [ ! -f "$d/$f" ]; then echo "  missing: $d/$f"; ok=1; fi
+            done
+            return $ok
+          }
+
+          # Zips (any depth) that really contain the project; one path per line.
+          list_project_zips() {
+            local z list
+            while IFS= read -r -d '' z; do
+              list="$(unzip -Z1 "$z" 2>/dev/null || true)"
+              if grep -qE '(^|/)settings\.gradle\.kts$' <<<"$list" \
+                 && grep -qE '(^|/)app/build\.gradle\.kts$' <<<"$list"; then
+                echo "$z"
+              fi
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 6 -type f -iname '*.zip' -not -path '*/.git/*' -print0)
+          }
+
+          echo "Repository root:"; ls -la "$GITHUB_WORKSPACE"
+
+          DIR=""; SOURCE=""
+
+          # 1) loose project files
+          SETTINGS="$(find_settings "$GITHUB_WORKSPACE")"
+          if [ -n "$SETTINGS" ]; then
+            CAND="$(dirname "$SETTINGS")"
+            echo "Found loose project at: $CAND"
+            if validate_dir "$CAND"; then DIR="$CAND"; SOURCE="repository files"
+            else echo "::warning::Loose project files are incomplete (see above); looking for a ZIP instead."; fi
+          fi
+
+          # 2) project zip (newest version wins)
+          if [ -z "$DIR" ]; then
+            ZIPS="$(list_project_zips | sort -V || true)"
+            if [ -z "$ZIPS" ]; then
+              echo "::error::No Android project found. Upload either the extracted project (settings.gradle.kts, build.gradle.kts, gradle.properties, app/) or the velvet-x.y.z.zip itself to the repository."
+              exit 1
+            fi
+            echo "ZIP candidates:"; echo "$ZIPS" | sed 's/^/  /'
+            ZIP="$(echo "$ZIPS" | sed -n '$p')"
+            echo "Using ZIP: $ZIP"
+            rm -rf "$STAGE"; mkdir -p "$STAGE"
+            unzip -q -o "$ZIP" -d "$STAGE"
+            SETTINGS="$(find_settings "$STAGE")"
+            if [ -z "$SETTINGS" ]; then echo "::error::$ZIP does not contain settings.gradle.kts"; exit 1; fi
+            CAND="$(dirname "$SETTINGS")"
+            if ! validate_dir "$CAND"; then echo "::error::The project inside $ZIP is incomplete (see list above)."; exit 1; fi
+            DIR="$CAND"; SOURCE="$ZIP"
+          fi
+
+          VER="$(sed -n 's/^appVersion=//p' "$DIR/gradle.properties" | tr -d '\r ' | sed -n '1p')"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project source : $SOURCE"
+          echo "Project dir    : $DIR"
+          echo "appVersion     : ${VER:-<missing>}"
+          echo "::notice title=Velvet project::source=$SOURCE version=${VER:-?}"
+          ls -la "$DIR"
+
+      # Catches the classic aapt2 / resource mistakes with a readable message.
+      # Never blocks the build (the real build is the source of truth).
+      - name: Resource sanity check
+        continue-on-error: true
+        shell: bash
+        env:
+          PROJ: ${{ steps.project.outputs.dir }}
+        run: |
+          python3 - "$PROJ" <<'PY'
+          import re, sys, glob, os
+          import xml.etree.ElementTree as ET
+          root = sys.argv[1]
+          res = os.path.join(root, "app/src/main/res")
+          bad = 0
+          def err(m):
+              global bad; bad += 1; print("::error::" + m)
+          def warn(m): print("::warning::" + m)
+          def load(p):
+              try:
+                  t = ET.parse(p)
+              except Exception as e:
+                  err(f"{os.path.relpath(p, root)}: XML is not well-formed: {e}"); return None
+              d = {}
+              for e in t.getroot():
+                  if e.get("name"): d[e.get("name")] = "".join(e.itertext())
+              return d
+          for p in glob.glob(res + "/**/*.xml", recursive=True):
+              if "/values" not in p: load(p)
+          base = load(res + "/values/strings.xml") or {}
+          for p in sorted(glob.glob(res + "/values-*/strings.xml")):
+              d = load(p)
+              if d is None: continue
+              rel = os.path.relpath(p, root)
+              miss = sorted(set(base) - set(d))
+              if miss: warn(f"{rel}: untranslated keys fall back to English: {', '.join(miss)}")
+              for k, v in d.items():
+                  quoted = v.startswith('"') and v.endswith('"')
+                  if not quoted and re.search(r"(?<!\\)'", v): err(f"{rel}: string '{k}' has an unescaped apostrophe (use \\' )")
+                  if re.match(r"[@?]", v): err(f"{rel}: string '{k}' starts with @ or ? (escape it with a backslash)")
+                  f = re.findall(r"%(?:\d+\$)?[a-zA-Z]", v)
+                  if len(f) > 1 and any("$" not in x for x in f): err(f"{rel}: string '{k}' has several non-positional % placeholders (use %1$s, %2$d)")
+                  if k in base:
+                      b = re.findall(r"%(?:\d+\$)?[a-zA-Z]", base[k])
+                      if sorted(x[-1] for x in f) != sorted(x[-1] for x in b): err(f"{rel}: string '{k}' placeholders differ from values/strings.xml")
+          for k, v in base.items():
+              if not (v.startswith('"') and v.endswith('"')) and re.search(r"(?<!\\)'", v): err(f"values/strings.xml: '{k}' has an unescaped apostrophe")
+          refs = set()
+          for f in glob.glob(os.path.join(root, "app/src/**/*.kt"), recursive=True) + glob.glob(os.path.join(root, "app/src/**/AndroidManifest.xml"), recursive=True):
+              s = open(f, encoding="utf8", errors="ignore").read()
+              refs |= set(re.findall(r"R\.string\.(\w+)", s)) | set(re.findall(r"@string/(\w+)", s))
+          miss = sorted(refs - set(base))
+          if miss: err("strings used in code/manifest but missing in values/strings.xml: " + ", ".join(miss))
+          dr = {os.path.splitext(os.path.basename(x))[0] for x in glob.glob(res + "/drawable*/*") + glob.glob(res + "/mipmap*/*")}
+          man = open(os.path.join(root, "app/src/main/AndroidManifest.xml"), encoding="utf8").read()
+          miss = sorted(set(re.findall(r"@(?:drawable|mipmap)/(\w+)", man)) - dr)
+          if miss: err("manifest references missing drawables: " + ", ".join(miss))
+          print("Resource check:", "problems found" if bad else "OK")
+          sys.exit(1 if bad else 0)
+          PY
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Licences are normally pre-accepted on the runner; this is a safety net.
+      - name: Android SDK licences (best effort)
+        continue-on-error: true
+        shell: bash
+        run: |
+          SDKM="$(command -v sdkmanager || true)"
+          [ -z "$SDKM" ] && [ -n "${ANDROID_HOME:-}" ] && SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -n "$SDKM" ] && [ -x "$SDKM" ]; then
+            set +o pipefail
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          else
+            echo "sdkmanager not found - relying on pre-installed SDK"
+          fi
+
+      - name: Compile
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          TASK: ${{ matrix.task }}
+        run: |
+          set -o pipefail
+          run_build() { gradle ":app:assemble${TASK}Release" --console=plain 2>&1 | tee "$1"; return "${PIPESTATUS[0]}"; }
+
+          run_build build.log && exit 0
+
+          # One automatic retry, only for network hiccups while downloading dependencies.
+          if grep -qiE 'Could not (resolve|GET|HEAD)|Read timed out|Connection (reset|refused)|Premature end of|Unable to (tunnel|connect)|Service Unavailable|Received status code 5' build.log; then
+            echo "::warning::Dependency download failed - retrying once."
+            cp build.log build-attempt1.log
+            run_build build.log && exit 0
+          fi
+          exit 1
+
+      - name: Short error summary
+        if: failure()
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          [ -f build.log ] || exit 0
+          sed -n '/What went wrong/,/^\* Try/p' build.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+          grep -E '^e: ' build.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+          {
+            echo '### Build error'
+            echo '```'
+            sed -n '/What went wrong/,/^\* Try/p' build.log | head -n 25
+            grep -E '^e: ' build.log | head -n 30
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.flavor }}
+          path: ${{ steps.project.outputs.dir }}/build*.log
+          if-no-files-found: ignore
+
+      - name: Package + version txt
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+          NOTE: ${{ matrix.note }}
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^appVersion=//p' gradle.properties | tr -d '\r ' | sed -n '1p')"
+          VER="${VER:-unknown}"
+          mkdir -p dist
+
+          mapfile -t apks < <(find app/build/outputs/apk -type f -name '*.apk' -path "*/${FLAVOR}/release/*" | sort)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::No APK found for flavor '$FLAVOR'. Build outputs:"
+            find app/build/outputs -type f 2>/dev/null || true
+            exit 1
+          fi
+          cp "${apks[0]}" "dist/Velvet-$VER-$FLAVOR.apk"
+
+          {
+            echo "Velvet $VER ($FLAVOR)"
+            echo "Built: $(date -u +%F) commit ${GITHUB_SHA::7}"
+            echo "For: $NOTE"
+            echo
+            if [ -f app/src/main/assets/CHANGELOG.md ]; then cat app/src/main/assets/CHANGELOG.md; fi
+          } > "dist/Velvet-$VER-$FLAVOR.txt"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velvet-${{ matrix.flavor }}
+          path: ${{ steps.project.outputs.dir }}/dist/*
+          if-no-files-found: error
