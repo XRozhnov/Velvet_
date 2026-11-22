@@ -1,0 +1,81 @@
+name: Compile
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { flavor: armv7,     task: Armv7,     note: "ARM 32-bit phones/tablets, Android 6.0+" }
+          - { flavor: armv8,     task: Armv8,     note: "ARM 64-bit phones/tablets, Android 7.0+" }
+          - { flavor: x86,       task: X86,       note: "x86/x86_64 emulators and Chromebooks, Android 7.0+" }
+          - { flavor: tv,        task: Tv,        note: "Android TV, remote UI, Android 6.0+" }
+          - { flavor: universal, task: Universal, note: "All devices, Android 8.0+" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project
+        id: loc
+        shell: bash
+        run: |
+          echo "Repo root:"; ls -la
+          S=$(find . -name settings.gradle.kts -not -path './.git/*' | head -n1)
+          if [ -z "$S" ]; then
+            echo "::error::settings.gradle.kts not found. Files were not uploaded completely (need settings.gradle.kts, build.gradle.kts, gradle.properties and the app/ folder)."
+            exit 1
+          fi
+          D=$(dirname "$S")
+          echo "dir=$D" >> "$GITHUB_OUTPUT"
+          echo "Project folder: $D"; ls -la "$D" "$D/app" || true
+
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+
+      - name: Compile
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          set -o pipefail
+          gradle :app:assemble${{ matrix.task }}Release --console=plain 2>&1 | tee build.log
+
+      - name: Short error summary
+        if: failure()
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          sed -n '/What went wrong/,/^\* Try/p' build.log | head -n 25 | while IFS= read -r l; do echo "::error::$l"; done
+          grep -E '^e: ' build.log | head -n 30 | while IFS= read -r l; do echo "::error::$l"; done
+          { echo '### Build error'; echo '```'; sed -n '/What went wrong/,/^\* Try/p' build.log | head -n 25; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.flavor }}
+          path: ${{ steps.loc.outputs.dir }}/build.log
+          if-no-files-found: ignore
+
+      - name: Package + version txt
+        shell: bash
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          VER=$(grep '^appVersion=' gradle.properties | cut -d= -f2)
+          mkdir -p dist
+          cp app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk dist/Velvet-$VER-${{ matrix.flavor }}.apk
+          {
+            echo "Velvet $VER (${{ matrix.flavor }})"
+            echo "Built: $(date -u +%F) commit ${GITHUB_SHA::7}"
+            echo "For: ${{ matrix.note }}"
+            echo; cat app/src/main/assets/CHANGELOG.md
+          } > dist/Velvet-$VER-${{ matrix.flavor }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velvet-${{ matrix.flavor }}
+          path: ${{ steps.loc.outputs.dir }}/dist/*
